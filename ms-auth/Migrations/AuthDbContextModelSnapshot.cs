@@ -16,7 +16,7 @@ partial class AuthDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261128143753_PersistRefreshTokenHashes";
+    public override string LastMigrationId => "20261128144921_PersistRefreshTokenExpiration";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -155,6 +155,9 @@ partial class AuthDbContextModelSnapshot : ModelSnapshot
                     .HasDefaultValueSql("now()");
 
                 b.Property<DateTimeOffset>("ExpiresAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<DateTimeOffset?>("RefreshExpiresAt")
                     .HasColumnType("timestamp with time zone");
 
                 b.Property<string>("RefreshTokenHash")

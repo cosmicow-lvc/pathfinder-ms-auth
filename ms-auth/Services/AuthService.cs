@@ -1,13 +1,17 @@
 using System.Net.Mail;
 using System.Security.Cryptography;
 using System.Text;
+using System.Security.Claims;
+using System.Globalization;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 using ms_auth.Data;
 using ms_auth.Entities;
 using MsAuth.Grpc;
 using Npgsql;
+using System.IdentityModel.Tokens.Jwt;
 using UserEntity = ms_auth.Entities.User;
 using GrpcRole = MsAuth.Grpc.Role;
 
@@ -15,8 +19,12 @@ namespace ms_auth.Services;
 
 public sealed class AuthService(
     AuthDbContext dbContext,
-    ILogger<AuthService> logger) : MsAuth.Grpc.AuthService.AuthServiceBase
+    ILogger<AuthService> logger,
+    JwtTokenOptions jwtOptions) : MsAuth.Grpc.AuthService.AuthServiceBase
 {
+    private static readonly TimeSpan AccessTokenLifetime = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan RefreshTokenLifetime = TimeSpan.FromDays(7);
+
     public override async Task<AuthResponse> Register(RegisterRequest request, ServerCallContext context)
     {
         var email = NormalizeAndValidateEmail(request.Email);
@@ -111,7 +119,9 @@ public sealed class AuthService(
                 candidate => candidate.RefreshTokenHash == HashToken(request.RefreshToken),
                 context.CancellationToken);
 
-        if (session is null || session.ExpiresAt <= DateTimeOffset.UtcNow)
+        if (session is null ||
+            session.RefreshExpiresAt is null ||
+            session.RefreshExpiresAt <= DateTimeOffset.UtcNow)
         {
             if (session is not null)
             {
@@ -258,9 +268,30 @@ public sealed class AuthService(
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var accessToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var now = DateTimeOffset.UtcNow;
+        var expiresAt = now.Add(AccessTokenLifetime);
+        var refreshExpiresAt = now.Add(RefreshTokenLifetime);
         var refreshToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(48)).ToLowerInvariant();
-        var expiresAt = DateTimeOffset.UtcNow.AddMinutes(15);
+        var claims = new List<Claim>
+        {
+            new(JwtRegisteredClaimNames.Sub, user.Id.ToString("D")),
+            new(JwtRegisteredClaimNames.Email, user.Email),
+            new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+            new(JwtRegisteredClaimNames.Iat, now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64)
+        };
+        claims.AddRange(user.UserRoles.Select(userRole => new Claim(ClaimTypes.Role, userRole.Role.Nombre)));
+
+        var signingCredentials = new SigningCredentials(
+            new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtOptions.SigningKey)),
+            SecurityAlgorithms.HmacSha256);
+        var jwt = new JwtSecurityToken(
+            issuer: jwtOptions.Issuer,
+            audience: jwtOptions.Audience,
+            claims: claims,
+            notBefore: now.UtcDateTime,
+            expires: expiresAt.UtcDateTime,
+            signingCredentials: signingCredentials);
+        var accessToken = new JwtSecurityTokenHandler().WriteToken(jwt);
 
         dbContext.Sessions.Add(new UserSession
         {
@@ -270,6 +301,7 @@ public sealed class AuthService(
             TokenHash = HashToken(accessToken),
             RefreshTokenHash = HashToken(refreshToken),
             ExpiresAt = expiresAt,
+            RefreshExpiresAt = refreshExpiresAt,
             CreatedAt = DateTimeOffset.UtcNow
         });
         await dbContext.SaveChangesAsync(cancellationToken);

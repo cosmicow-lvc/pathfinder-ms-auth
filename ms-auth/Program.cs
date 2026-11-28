@@ -1,8 +1,20 @@
 using ms_auth.Services;
 using ms_auth.Data;
 using Microsoft.EntityFrameworkCore;
+using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var signingKey = builder.Configuration["Jwt:SigningKey"];
+if (string.IsNullOrWhiteSpace(signingKey) || Encoding.UTF8.GetByteCount(signingKey) < 32)
+{
+    throw new InvalidOperationException("Jwt:SigningKey debe tener al menos 32 bytes UTF-8.");
+}
+
+builder.Services.AddSingleton(new JwtTokenOptions(
+    signingKey,
+    builder.Configuration["Jwt:Issuer"] ?? "pathfinder-ms-auth",
+    builder.Configuration["Jwt:Audience"] ?? "pathfinder-bff"));
 
 // Add services to the container.
 builder.Services.AddGrpc();
