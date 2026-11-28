@@ -78,3 +78,19 @@ dotnet ef migrations remove --project .\ms-auth\ms-auth.csproj --startup-project
 ```powershell
 dotnet run --project .\ms-auth\ms-auth.csproj
 ```
+
+## Pruebas unitarias y cobertura
+
+Las pruebas de `AuthService` usan xUnit, Moq y una base SQLite en memoria aislada por prueba. Ejecuta las pruebas desde la raíz del repositorio:
+
+```powershell
+dotnet test .\ms-auth.Tests\ms-auth.Tests.csproj
+```
+
+Para generar el reporte de cobertura Cobertura con Coverlet:
+
+```powershell
+dotnet test .\ms-auth.Tests\ms-auth.Tests.csproj --collect:"XPlat Code Coverage"
+```
+
+El archivo `coverage.cobertura.xml` se genera en una carpeta GUID dentro de `ms-auth.Tests\TestResults`. Los resultados de cobertura son reportes generados y no se guardan en el repositorio.

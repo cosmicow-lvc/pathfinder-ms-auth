@@ -336,6 +336,11 @@ public sealed class AuthService(
 
     private static string NormalizeAndValidateEmail(string email)
     {
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            throw InvalidArgument("Email inválido.");
+        }
+
         var normalizedEmail = email.Trim();
         try
         {
