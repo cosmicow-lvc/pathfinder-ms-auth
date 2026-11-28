@@ -1,10 +1,16 @@
 using ms_auth.Services;
+using ms_auth.Data;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
 builder.Services.AddGrpc();
-builder.Services.AddSingleton<AuthService>();
+builder.Services.AddScoped<AuthService>();
+builder.Services.AddDbContext<AuthDbContext>(options =>
+    options.UseNpgsql(
+        builder.Configuration.GetConnectionString("AuthDatabase"),
+        npgsql => npgsql.MigrationsAssembly(typeof(AuthDbContext).Assembly.FullName)));
 
 var app = builder.Build();
 
