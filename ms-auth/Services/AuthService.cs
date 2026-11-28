@@ -1,276 +1,354 @@
-using System.Collections.Concurrent;
+using System.Net.Mail;
 using System.Security.Cryptography;
+using System.Text;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
+using Microsoft.EntityFrameworkCore;
+using ms_auth.Data;
+using ms_auth.Entities;
 using MsAuth.Grpc;
+using Npgsql;
+using UserEntity = ms_auth.Entities.User;
+using GrpcRole = MsAuth.Grpc.Role;
 
 namespace ms_auth.Services;
 
-public sealed class AuthService(ILogger<AuthService> logger) : MsAuth.Grpc.AuthService.AuthServiceBase
+public sealed class AuthService(
+    AuthDbContext dbContext,
+    ILogger<AuthService> logger) : MsAuth.Grpc.AuthService.AuthServiceBase
 {
-    private readonly ConcurrentDictionary<string, StoredUser> _users = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, StoredSession> _sessions = new(StringComparer.Ordinal);
-    private readonly Role[] _roles =
-    [
-        new Role { Id = 1, Nombre = "user", Descripcion = "Usuario estándar" },
-        new Role { Id = 2, Nombre = "admin", Descripcion = "Administrador" }
-    ];
-
-    public override Task<AuthResponse> Register(RegisterRequest request, ServerCallContext context)
+    public override async Task<AuthResponse> Register(RegisterRequest request, ServerCallContext context)
     {
-        ValidateEmail(request.Email);
+        var email = NormalizeAndValidateEmail(request.Email);
         ValidatePassword(request.Password);
 
-        if (string.IsNullOrWhiteSpace(request.Nombre))
+        if (string.IsNullOrWhiteSpace(request.Nombre) || request.Nombre.Trim().Length > 255)
         {
-            throw InvalidArgument("El nombre es obligatorio.");
+            throw InvalidArgument("El nombre es obligatorio y no puede superar 255 caracteres.");
         }
 
-        if (_users.Values.Any(user => user.Email.Equals(request.Email, StringComparison.OrdinalIgnoreCase)))
+        if (await dbContext.Users.AnyAsync(user => user.Email == email, context.CancellationToken))
         {
-            throw new RpcException(new Status(StatusCode.AlreadyExists, "El email ya está registrado."));
+            throw EmailAlreadyExists();
         }
 
-        var user = new StoredUser(
-            Guid.NewGuid().ToString("D"),
-            request.Email.Trim(),
-            request.Nombre.Trim(),
-            HashPassword(request.Password),
-            true,
-            [_roles[0]],
-            DateTime.UtcNow);
-
-        if (!_users.TryAdd(user.Id, user))
+        var defaultRole = await dbContext.Roles.SingleOrDefaultAsync(
+            role => role.Id == 2,
+            context.CancellationToken);
+        if (defaultRole is null)
         {
-            throw new RpcException(new Status(StatusCode.Internal, "No se pudo crear el usuario."));
+            throw new RpcException(new Status(StatusCode.Internal, "No está configurado el rol de usuario."));
         }
 
-        return Task.FromResult(CreateAuthResponse(user, context.CancellationToken));
+        var user = new UserEntity
+        {
+            Id = Guid.NewGuid(),
+            Email = email,
+            Nombre = request.Nombre.Trim(),
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password, workFactor: 12),
+            Activo = true,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+            UserRoles =
+            [
+                new UserRole
+                {
+                    Role = defaultRole,
+                    RoleId = defaultRole.Id,
+                    AssignedAt = DateTimeOffset.UtcNow
+                }
+            ]
+        };
+
+        dbContext.Users.Add(user);
+        try
+        {
+            await dbContext.SaveChangesAsync(context.CancellationToken);
+        }
+        catch (DbUpdateException exception) when (IsEmailUniqueViolation(exception))
+        {
+            throw EmailAlreadyExists();
+        }
+
+        return await CreateAuthResponse(user, string.Empty, context.CancellationToken);
     }
 
-    public override Task<AuthResponse> Login(LoginRequest request, ServerCallContext context)
+    public override async Task<AuthResponse> Login(LoginRequest request, ServerCallContext context)
     {
-        ValidateEmail(request.Email);
+        var email = NormalizeAndValidateEmail(request.Email);
+        var user = await dbContext.Users
+            .Include(candidate => candidate.UserRoles)
+            .ThenInclude(userRole => userRole.Role)
+            .SingleOrDefaultAsync(candidate => candidate.Email == email, context.CancellationToken);
 
-        var user = _users.Values.FirstOrDefault(candidate =>
-            candidate.Email.Equals(request.Email, StringComparison.OrdinalIgnoreCase));
-
-        if (user is null || !VerifyPassword(request.Password, user.PasswordHash))
+        if (user is null || !BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
         {
             throw new RpcException(new Status(StatusCode.Unauthenticated, "Credenciales inválidas."));
         }
 
-        if (!user.Active)
+        if (!user.Activo)
         {
             throw new RpcException(new Status(StatusCode.PermissionDenied, "El usuario está inactivo."));
         }
 
-        return Task.FromResult(CreateAuthResponse(user, context.CancellationToken));
+        return await CreateAuthResponse(user, request.UserAgent, context.CancellationToken);
     }
 
-    public override Task<AuthResponse> RefreshToken(RefreshTokenRequest request, ServerCallContext context)
+    public override async Task<AuthResponse> RefreshToken(
+        RefreshTokenRequest request,
+        ServerCallContext context)
     {
         if (string.IsNullOrWhiteSpace(request.RefreshToken))
         {
             throw new RpcException(new Status(StatusCode.Unauthenticated, "Refresh token inválido."));
         }
 
-        if (!_sessions.TryGetValue(request.RefreshToken, out var session) ||
-            session.ExpiresAt <= DateTime.UtcNow)
+        var session = await dbContext.Sessions
+            .Include(candidate => candidate.User)
+            .ThenInclude(user => user.UserRoles)
+            .ThenInclude(userRole => userRole.Role)
+            .SingleOrDefaultAsync(
+                candidate => candidate.RefreshTokenHash == HashToken(request.RefreshToken),
+                context.CancellationToken);
+
+        if (session is null || session.ExpiresAt <= DateTimeOffset.UtcNow)
         {
+            if (session is not null)
+            {
+                dbContext.Sessions.Remove(session);
+                await dbContext.SaveChangesAsync(context.CancellationToken);
+            }
+
             throw new RpcException(new Status(StatusCode.Unauthenticated, "Refresh token expirado o revocado."));
         }
 
-        if (!_users.TryGetValue(session.UserId, out var user))
+        if (!session.User.Activo)
         {
-            throw new RpcException(new Status(StatusCode.NotFound, "Usuario inexistente."));
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "El usuario está inactivo."));
         }
 
-        _sessions.TryRemove(request.RefreshToken, out _);
-        return Task.FromResult(CreateAuthResponse(user, context.CancellationToken));
+        var user = session.User;
+        var userAgent = session.UserAgent;
+        dbContext.Sessions.Remove(session);
+        await dbContext.SaveChangesAsync(context.CancellationToken);
+
+        return await CreateAuthResponse(user, userAgent, context.CancellationToken);
     }
 
-    public override Task<LogoutResponse> Logout(LogoutRequest request, ServerCallContext context)
+    public override async Task<LogoutResponse> Logout(LogoutRequest request, ServerCallContext context)
     {
-        var removed = _sessions.Values
-            .Where(session => session.AccessToken == request.AccessToken)
-            .Select(session => _sessions.TryRemove(session.RefreshToken, out _))
-            .Any(removedSession => removedSession);
+        if (string.IsNullOrWhiteSpace(request.AccessToken))
+        {
+            return new LogoutResponse { Success = false };
+        }
 
-        return Task.FromResult(new LogoutResponse { Success = removed });
+        var session = await dbContext.Sessions.SingleOrDefaultAsync(
+            candidate => candidate.TokenHash == HashToken(request.AccessToken),
+            context.CancellationToken);
+        if (session is null)
+        {
+            return new LogoutResponse { Success = false };
+        }
+
+        dbContext.Sessions.Remove(session);
+        await dbContext.SaveChangesAsync(context.CancellationToken);
+        return new LogoutResponse { Success = true };
     }
 
-    public override Task<ValidateTokenResponse> ValidateToken(ValidateTokenRequest request, ServerCallContext context)
+    public override async Task<ValidateTokenResponse> ValidateToken(
+        ValidateTokenRequest request,
+        ServerCallContext context)
     {
-        var session = _sessions.Values.FirstOrDefault(candidate =>
-            candidate.AccessToken == request.AccessToken);
+        if (string.IsNullOrWhiteSpace(request.AccessToken))
+        {
+            return InvalidTokenResponse("malformed");
+        }
+
+        var session = await dbContext.Sessions
+            .Include(candidate => candidate.User)
+            .ThenInclude(user => user.UserRoles)
+            .ThenInclude(userRole => userRole.Role)
+            .SingleOrDefaultAsync(
+                candidate => candidate.TokenHash == HashToken(request.AccessToken),
+                context.CancellationToken);
 
         if (session is null)
         {
-            return Task.FromResult(new ValidateTokenResponse
-            {
-                Valid = false,
-                Reason = "revoked"
-            });
+            return InvalidTokenResponse("revoked");
         }
 
-        if (session.ExpiresAt <= DateTime.UtcNow)
+        if (session.ExpiresAt <= DateTimeOffset.UtcNow)
         {
-            _sessions.TryRemove(session.RefreshToken, out _);
-            return Task.FromResult(new ValidateTokenResponse
-            {
-                Valid = false,
-                Reason = "expired"
-            });
+            dbContext.Sessions.Remove(session);
+            await dbContext.SaveChangesAsync(context.CancellationToken);
+            return InvalidTokenResponse("expired");
         }
 
-        if (!_users.TryGetValue(session.UserId, out var user) || !user.Active)
+        if (!session.User.Activo)
         {
-            return Task.FromResult(new ValidateTokenResponse
-            {
-                Valid = false,
-                Reason = "revoked"
-            });
+            return InvalidTokenResponse("revoked");
         }
 
-        return Task.FromResult(new ValidateTokenResponse
+        return new ValidateTokenResponse
         {
             Valid = true,
-            User = ToGrpcUser(user)
-        });
+            User = ToGrpcUser(session.User)
+        };
     }
 
-    public override Task<User> AssignRole(AssignRoleRequest request, ServerCallContext context)
+    public override async Task<MsAuth.Grpc.User> AssignRole(AssignRoleRequest request, ServerCallContext context)
     {
-        if (!_users.TryGetValue(request.UserId, out var user))
+        if (!Guid.TryParse(request.UserId, out var userId))
         {
             throw new RpcException(new Status(StatusCode.NotFound, "Usuario inexistente."));
         }
 
-        var role = _roles.FirstOrDefault(candidate => candidate.Id == request.RoleId);
+        var user = await dbContext.Users
+            .Include(candidate => candidate.UserRoles)
+            .ThenInclude(userRole => userRole.Role)
+            .SingleOrDefaultAsync(candidate => candidate.Id == userId, context.CancellationToken);
+        if (user is null)
+        {
+            throw new RpcException(new Status(StatusCode.NotFound, "Usuario inexistente."));
+        }
+
+        var role = await dbContext.Roles.SingleOrDefaultAsync(
+            candidate => candidate.Id == request.RoleId,
+            context.CancellationToken);
         if (role is null)
         {
             throw new RpcException(new Status(StatusCode.NotFound, "Rol inexistente."));
         }
 
-        var roles = user.Roles
-            .Append(role)
-            .DistinctBy(candidate => candidate.Id)
-            .ToArray();
-
-        var updated = user with { Roles = roles };
-        _users.TryUpdate(request.UserId, updated, user);
+        if (user.UserRoles.All(userRole => userRole.RoleId != role.Id))
+        {
+            user.UserRoles.Add(new UserRole
+            {
+                UserId = user.Id,
+                RoleId = role.Id,
+                Role = role,
+                AssignedAt = DateTimeOffset.UtcNow
+            });
+            await dbContext.SaveChangesAsync(context.CancellationToken);
+        }
 
         logger.LogInformation("Assigned role {RoleId} to user {UserId}", request.RoleId, request.UserId);
-        return Task.FromResult(ToGrpcUser(updated));
+        return ToGrpcUser(user);
     }
 
-    public override Task<ListRolesResponse> ListRoles(ListRolesRequest request, ServerCallContext context)
+    public override async Task<ListRolesResponse> ListRoles(ListRolesRequest request, ServerCallContext context)
     {
+        var roles = await dbContext.Roles
+            .OrderBy(role => role.Id)
+            .ToListAsync(context.CancellationToken);
         var response = new ListRolesResponse();
-        response.Roles.AddRange(_roles.Select(role => new Role
+        response.Roles.AddRange(roles.Select(role => new GrpcRole
         {
             Id = role.Id,
             Nombre = role.Nombre,
-            Descripcion = role.Descripcion
+            Descripcion = role.Description
         }));
-        return Task.FromResult(response);
+        return response;
     }
 
-    private AuthResponse CreateAuthResponse(StoredUser user, CancellationToken cancellationToken)
+    private async Task<AuthResponse> CreateAuthResponse(
+        UserEntity user,
+        string userAgent,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         var accessToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         var refreshToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(48)).ToLowerInvariant();
-        var expiresAt = DateTime.UtcNow.AddMinutes(15);
+        var expiresAt = DateTimeOffset.UtcNow.AddMinutes(15);
 
-        _sessions[refreshToken] = new StoredSession(
-            user.Id,
-            accessToken,
-            refreshToken,
-            expiresAt);
+        dbContext.Sessions.Add(new UserSession
+        {
+            Id = Guid.NewGuid(),
+            UserId = user.Id,
+            UserAgent = userAgent.Length <= 255 ? userAgent : userAgent[..255],
+            TokenHash = HashToken(accessToken),
+            RefreshTokenHash = HashToken(refreshToken),
+            ExpiresAt = expiresAt,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await dbContext.SaveChangesAsync(cancellationToken);
 
         return new AuthResponse
         {
             AccessToken = accessToken,
             RefreshToken = refreshToken,
-            ExpiresAt = Timestamp.FromDateTime(expiresAt),
+            ExpiresAt = Timestamp.FromDateTime(expiresAt.UtcDateTime),
             User = ToGrpcUser(user)
         };
     }
 
-    private static User ToGrpcUser(StoredUser user)
+    private static MsAuth.Grpc.User ToGrpcUser(UserEntity user)
     {
-        var response = new User
+        var response = new MsAuth.Grpc.User
         {
-            Id = user.Id,
+            Id = user.Id.ToString("D"),
             Email = user.Email,
             Nombre = user.Nombre,
-            Activo = user.Active,
-            CreatedAt = Timestamp.FromDateTime(DateTime.SpecifyKind(user.CreatedAt, DateTimeKind.Utc))
+            Activo = user.Activo,
+            CreatedAt = Timestamp.FromDateTime(user.CreatedAt.UtcDateTime)
         };
-        response.Roles.AddRange(user.Roles.Select(role => new Role
+        response.Roles.AddRange(user.UserRoles.Select(userRole => new GrpcRole
         {
-            Id = role.Id,
-            Nombre = role.Nombre,
-            Descripcion = role.Descripcion
+            Id = userRole.Role.Id,
+            Nombre = userRole.Role.Nombre,
+            Descripcion = userRole.Role.Description
         }));
         return response;
     }
 
-    private static void ValidateEmail(string email)
+    private static string NormalizeAndValidateEmail(string email)
     {
-        if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
+        var normalizedEmail = email.Trim();
+        try
+        {
+            var parsedEmail = new MailAddress(normalizedEmail);
+            if (normalizedEmail.Length > 255 ||
+                !parsedEmail.Address.Equals(normalizedEmail, StringComparison.OrdinalIgnoreCase) ||
+                !parsedEmail.Host.Contains('.'))
+            {
+                throw InvalidArgument("Email inválido.");
+            }
+        }
+        catch (FormatException)
         {
             throw InvalidArgument("Email inválido.");
         }
+
+        return normalizedEmail.ToLowerInvariant();
     }
 
     private static void ValidatePassword(string password)
     {
-        if (string.IsNullOrWhiteSpace(password) || password.Length < 8)
+        if (string.IsNullOrWhiteSpace(password) ||
+            password.Length < 8 ||
+            Encoding.UTF8.GetByteCount(password) > 72)
         {
-            throw InvalidArgument("La contraseña debe tener al menos 8 caracteres.");
+            throw InvalidArgument("La contraseña debe tener entre 8 caracteres y 72 bytes UTF-8.");
         }
     }
+
+    private static bool IsEmailUniqueViolation(DbUpdateException exception) =>
+        exception.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.UniqueViolation,
+            ConstraintName: "IX_users_Email"
+        };
+
+    private static RpcException EmailAlreadyExists() =>
+        new(new Status(StatusCode.AlreadyExists, "El email ya está registrado."));
+
+    private static ValidateTokenResponse InvalidTokenResponse(string reason) =>
+        new() { Valid = false, Reason = reason };
 
     private static RpcException InvalidArgument(string message) =>
         new(new Status(StatusCode.InvalidArgument, message));
 
-    private static string HashPassword(string password)
-    {
-        var salt = RandomNumberGenerator.GetBytes(16);
-        var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, 100_000, HashAlgorithmName.SHA256, 32);
-        return $"{Convert.ToHexString(salt)}.{Convert.ToHexString(hash)}";
-    }
-
-    private static bool VerifyPassword(string password, string storedHash)
-    {
-        var parts = storedHash.Split('.', 2);
-        if (parts.Length != 2)
-        {
-            return false;
-        }
-
-        var salt = Convert.FromHexString(parts[0]);
-        var expectedHash = Convert.FromHexString(parts[1]);
-        var actualHash = Rfc2898DeriveBytes.Pbkdf2(password, salt, 100_000, HashAlgorithmName.SHA256, expectedHash.Length);
-        return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
-    }
-
-    private sealed record StoredUser(
-        string Id,
-        string Email,
-        string Nombre,
-        string PasswordHash,
-        bool Active,
-        Role[] Roles,
-        DateTime CreatedAt);
-
-    private sealed record StoredSession(
-        string UserId,
-        string AccessToken,
-        string RefreshToken,
-        DateTime ExpiresAt);
+    private static string HashToken(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 }

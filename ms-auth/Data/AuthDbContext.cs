@@ -40,8 +40,11 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
             entity.HasKey(session => session.Id);
             entity.Property(session => session.UserAgent).IsRequired().HasMaxLength(255);
             entity.Property(session => session.TokenHash).IsRequired().HasMaxLength(255);
+            entity.Property(session => session.RefreshTokenHash).HasMaxLength(64);
             entity.Property(session => session.ExpiresAt).IsRequired();
             entity.Property(session => session.CreatedAt).HasDefaultValueSql("now()");
+            entity.HasIndex(session => session.TokenHash).IsUnique();
+            entity.HasIndex(session => session.RefreshTokenHash).IsUnique();
         });
 
         modelBuilder.Entity<Role>(entity =>

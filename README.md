@@ -36,6 +36,12 @@ El contexto `AuthDbContext` administra las siguientes tablas:
 
 La migración inicial crea las tablas, sus claves foráneas e índices. También agrega los roles iniciales `admin` y `user`.
 
+## Credenciales y sesiones
+
+Las contraseñas se guardan usando BCrypt (factor de trabajo 12); se aceptan contraseñas de al menos 8 caracteres y hasta 72 bytes UTF-8. Los emails se validan, recortan y normalizan a minúsculas antes de guardarse; el índice único de PostgreSQL evita duplicados para los registros del servicio.
+
+Los usuarios y las sesiones se persisten en PostgreSQL. Los tokens de acceso y de actualización se guardan como hashes SHA-256, no como texto plano. Después de desplegar una versión con cambios de esquema, aplica las migraciones pendientes antes de iniciar el servicio.
+
 ## Migraciones
 
 Crear una nueva migración después de modificar el modelo:

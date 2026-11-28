@@ -6,6 +6,7 @@ public sealed class UserSession
     public Guid UserId { get; set; }
     public required string UserAgent { get; set; }
     public required string TokenHash { get; set; }
+    public string? RefreshTokenHash { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 
