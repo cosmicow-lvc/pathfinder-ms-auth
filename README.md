@@ -79,6 +79,23 @@ dotnet ef migrations remove --project .\ms-auth\ms-auth.csproj --startup-project
 dotnet run --project .\ms-auth\ms-auth.csproj
 ```
 
+## Ejecutar con Docker
+
+Construye la imagen desde la raíz del repositorio:
+
+```powershell
+docker build -f Dockerfile-ms-auth -t pathfinder-ms-auth .
+```
+
+Ejecuta el contenedor; los secretos y la conexión a PostgreSQL se pasan por variables de entorno:
+
+```powershell
+docker run --rm -p 8080:8080 `
+  -e ConnectionStrings__AuthDatabase="Host=host.docker.internal;Port=55432;Database=pathfinder_auth;Username=postgres;Password=postgres" `
+  -e Jwt__SigningKey="<clave-base64-de-al-menos-32-bytes>" `
+  pathfinder-ms-auth
+```
+
 ## Pruebas unitarias y cobertura
 
 Las pruebas de `AuthService` usan xUnit, Moq y una base SQLite en memoria aislada por prueba. Ejecuta las pruebas desde la raíz del repositorio:
